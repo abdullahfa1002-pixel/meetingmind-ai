@@ -1,0 +1,32 @@
+services:
+  api:
+    build: .
+    env_file: .env.production
+    environment:
+      MM_APP_ENV: production
+      MM_STORAGE: /data
+      MM_MODEL_DIR: /data/models
+      MM_FRONTEND_DIR: /app/frontend/dist
+      HF_HOME: /data/huggingface
+      PORT: "8000"
+    volumes:
+      - meetingmind-data:/data
+    restart: unless-stopped
+    stop_grace_period: 35s
+  https:
+    image: caddy:2.10-alpine
+    environment:
+      MM_BACKEND_HOST: ${MM_BACKEND_HOST:?Set MM_BACKEND_HOST in .env.production}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  meetingmind-data:
+  caddy-data:
