@@ -1,6 +1,7 @@
-# Starts an isolated, password-protected test workspace. Cloudflare handles its HTTPS traffic.
+# Starts an isolated, password-protected workspace through a test-only HTTPS tunnel.
 param(
-    [Parameter(Mandatory=$true)][string]$Cloudflared,
+    [string]$Cloudflared,
+    [string]$SshKnownHosts,
     [string]$Python = '.meetingmind-venv/Scripts/python.exe',
     [ValidateRange(1024,65535)][int]$Port = 8787,
     [string]$LocalModelUrl,
@@ -9,7 +10,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$cloudflaredPath = (Resolve-Path -LiteralPath $Cloudflared).Path
+if ([bool]$Cloudflared -eq [bool]$SshKnownHosts) {
+    throw 'Choose one tunnel using -Cloudflared or -SshKnownHosts.'
+}
 $pythonPath = (Resolve-Path -LiteralPath $Python).Path
 $preview = Join-Path $root '.tooling/preview-deployment'
 $frontend = Join-Path $root 'frontend/dist'
@@ -31,19 +34,36 @@ $tunnel = $null
 $api = $null
 try {
     $tunnelLog = Join-Path $preview 'tunnel.log'
+    $tunnelOutput = Join-Path $preview 'tunnel.out.log'
     $tunnelConfig = @{
-        FilePath = $cloudflaredPath
-        ArgumentList = @('tunnel','--no-autoupdate','--protocol','http2','--edge-ip-version','4',
-                         '--url',"http://127.0.0.1:$Port")
         PassThru = $true
         WindowStyle = 'Hidden'
         RedirectStandardError = $tunnelLog
-        RedirectStandardOutput = Join-Path $preview 'tunnel.out.log'
+        RedirectStandardOutput = $tunnelOutput
+    }
+    if ($SshKnownHosts) {
+        $knownHosts = (Resolve-Path -LiteralPath $SshKnownHosts).Path
+        $fingerprint = ssh-keygen.exe -lf $knownHosts
+        $expected = 'SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM'
+        if ($LASTEXITCODE -ne 0 -or @($fingerprint).Count -ne 1 -or $fingerprint -notmatch [regex]::Escape($expected)) {
+            throw 'The known-hosts file must contain the verified localhost.run ED25519 key.'
+        }
+        $tunnelConfig.FilePath = (Get-Command ssh.exe).Source
+        $tunnelConfig.ArgumentList = @('-T','-F','NUL','-o','BatchMode=yes','-o','ExitOnForwardFailure=yes',
+            '-o','StrictHostKeyChecking=yes','-o','GlobalKnownHostsFile=NUL','-o',('"UserKnownHostsFile={0}"' -f $knownHosts),
+            '-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','IdentityFile=none','-o','ServerAliveInterval=30',
+            '-R',"80:127.0.0.1:$Port",'nokey@localhost.run')
+        $urlPattern = 'https://[a-z0-9-]+(?:\.app)?\.lhr\.life'
+    } else {
+        $tunnelConfig.FilePath = (Resolve-Path -LiteralPath $Cloudflared).Path
+        $tunnelConfig.ArgumentList = @('tunnel','--no-autoupdate','--protocol','http2','--edge-ip-version','4',
+            '--url',"http://127.0.0.1:$Port")
+        $urlPattern = 'https://[a-z0-9-]+\.trycloudflare\.com'
     }
     $tunnel = Start-Process @tunnelConfig
     $public = $null
     for ($i = 0; $i -lt 160 -and -not $tunnel.HasExited -and -not $public; $i++) {
-        $match = Select-String -LiteralPath $tunnelLog -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' -ErrorAction SilentlyContinue |
+        $match = Select-String -LiteralPath @($tunnelLog, $tunnelOutput) -Pattern $urlPattern -ErrorAction SilentlyContinue |
             Select-Object -First 1
         if ($match) { $public = $match.Matches[0].Value } else { Start-Sleep -Milliseconds 300 }
     }
