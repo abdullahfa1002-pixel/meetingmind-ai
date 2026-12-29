@@ -4,6 +4,8 @@ param(
     [string]$SshKnownHosts,
     [string]$Python = '.meetingmind-venv/Scripts/python.exe',
     [ValidateRange(1024,65535)][int]$Port = 8787,
+    [string]$FrontendOrigin,
+    [string]$VercelCli,
     [string]$LocalModelUrl,
     [string]$LocalModelName,
     [string]$LocalModelKeyFile
@@ -14,6 +16,10 @@ if ([bool]$Cloudflared -eq [bool]$SshKnownHosts) {
     throw 'Choose one tunnel using -Cloudflared or -SshKnownHosts.'
 }
 $pythonPath = (Resolve-Path -LiteralPath $Python).Path
+if ($VercelCli) {
+    if (-not $FrontendOrigin) { throw 'Set -FrontendOrigin when syncing Vercel routes.' }
+    $VercelCli = (Resolve-Path -LiteralPath $VercelCli).Path
+}
 $preview = Join-Path $root '.tooling/preview-deployment'
 $frontend = Join-Path $root 'frontend/dist'
 if (-not (Test-Path -LiteralPath (Join-Path $frontend 'index.html'))) {
@@ -30,6 +36,29 @@ if (-not (Test-Path -LiteralPath $secretFile)) {
     Set-Content -LiteralPath $secretFile -Value $password -Encoding ASCII
 }
 . (Join-Path $PSScriptRoot 'local-tools.ps1')
+
+function Get-PreviewOrigin {
+    $match = Select-String -LiteralPath @($tunnelLog, $tunnelOutput) -Pattern $urlPattern -ErrorAction SilentlyContinue |
+        Select-Object -Last 1
+    if ($match) { $match.Matches[0].Value }
+}
+
+function Start-PreviewApi([string]$origin) {
+    $env:MM_PUBLIC_ORIGIN = $origin
+    $process = Start-Process @apiConfig
+    for ($i = 0; $i -lt 100 -and -not $process.HasExited; $i++) {
+        $health = curl.exe -fs --max-time 2 -H "Host: $(([Uri]$origin).Host)" "http://127.0.0.1:$Port/api/v1/health"
+        if ($LASTEXITCODE -eq 0 -and ($health | ConvertFrom-Json).status -eq 'ok') { return $process }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $process.HasExited) { Stop-Process -InputObject $process }
+    throw "The preview API did not start. Check $preview/api.err.log."
+}
+
+function Sync-PreviewRoutes([string]$origin) {
+    & (Join-Path $PSScriptRoot 'publish-backend-routes.ps1') -BackendOrigin $origin -VercelCli $VercelCli
+}
+
 $tunnel = $null
 $api = $null
 try {
@@ -63,9 +92,8 @@ try {
     $tunnel = Start-Process @tunnelConfig
     $public = $null
     for ($i = 0; $i -lt 160 -and -not $tunnel.HasExited -and -not $public; $i++) {
-        $match = Select-String -LiteralPath @($tunnelLog, $tunnelOutput) -Pattern $urlPattern -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($match) { $public = $match.Matches[0].Value } else { Start-Sleep -Milliseconds 300 }
+        $public = Get-PreviewOrigin
+        if (-not $public) { Start-Sleep -Milliseconds 300 }
     }
     if (-not $public) { throw "The free tunnel did not establish. Check $tunnelLog." }
 
@@ -74,7 +102,9 @@ try {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
     }
     $env:MM_APP_ENV = 'production'
-    $env:MM_PUBLIC_ORIGIN = $public
+    if ($FrontendOrigin) {
+        $env:MM_FRONTEND_ORIGIN = $FrontendOrigin
+    }
     $env:MM_STORAGE = Join-Path $preview 'storage'
     $env:MM_MODEL_DIR = Join-Path $root 'storage/models'
     $env:MM_FRONTEND_DIR = $frontend
@@ -96,20 +126,33 @@ try {
         RedirectStandardOutput = Join-Path $preview 'api.out.log'
         RedirectStandardError = Join-Path $preview 'api.err.log'
     }
-    $api = Start-Process @apiConfig
-    $ready = $false
-    for ($i = 0; $i -lt 100 -and -not $api.HasExited -and -not $ready; $i++) {
-        try {
-            $health = curl.exe -fs --max-time 2 -H "Host: $(([Uri]$public).Host)" "http://127.0.0.1:$Port/api/v1/health"
-            $ready = ($LASTEXITCODE -eq 0) -and (($health | ConvertFrom-Json).status -eq 'ok')
-            if (-not $ready) { Start-Sleep -Milliseconds 250 }
-        } catch { Start-Sleep -Milliseconds 250 }
-    }
-    if (-not $ready) { throw "The preview API did not start. Check $preview/api.err.log." }
+    $api = Start-PreviewApi $public
+    $published = $null
+    $signinOrigin = if ($FrontendOrigin) { $FrontendOrigin } else { $public }
     Write-Host "MeetingMind test preview $public"
-    Write-Host "Sign in at $public/access as meetingmind. Password file $secretFile"
+    Write-Host "Sign in at $signinOrigin/access as meetingmind. Password file $secretFile"
     Write-Host 'Use public test recordings. Keep this terminal open.'
-    while (-not $api.HasExited -and -not $tunnel.HasExited) { Start-Sleep -Seconds 2 }
+    while (-not $api.HasExited -and -not $tunnel.HasExited) {
+        if ($VercelCli) {
+            $current = Get-PreviewOrigin
+            if ($current -and $current -ne $public) {
+                Stop-Process -InputObject $api
+                $api.WaitForExit()
+                $api = Start-PreviewApi $current
+                $public = $current
+            }
+            if ($public -ne $published) {
+                try {
+                    Sync-PreviewRoutes $public
+                    $published = $public
+                } catch {
+                    Write-Warning $_.Exception.Message
+                    Start-Sleep -Seconds 12
+                }
+            }
+        }
+        Start-Sleep -Seconds 2
+    }
 } finally {
     foreach ($process in @($api, $tunnel)) {
         if ($process -and -not $process.HasExited) { Stop-Process -InputObject $process -ErrorAction SilentlyContinue }

@@ -64,6 +64,12 @@ If GitHub CLI authorization is still pending, complete `gh auth login --hostname
 
 ## Free Windows test preview
 
+The submitted beta at `https://meetingmind-ai-tau.vercel.app` can temporarily use this preview backend. When restarting the preview with a new URL, pass both `-FrontendOrigin https://meetingmind-ai-tau.vercel.app` and `-VercelCli <path-to-vercel.cmd>` to `start-preview.ps1`. For an already running backend, run the following from the linked project. It checks public readiness, workspace protection, and staging before publishing the two existing rewrites. A preview tunnel still goes offline when the laptop or launcher stops.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/publish-backend-routes.ps1 -BackendOrigin https://backend.example.com -VercelCli path/to/vercel.cmd
+```
+
 Build the frontend with a same-origin API and run `powershell -ExecutionPolicy Bypass -File scripts/start-preview.ps1 -Cloudflared path/to/cloudflared.exe` from the workspace. You can also pass `-SshKnownHosts path/to/known-hosts` in place of Cloudflared to use localhost.run. That file must contain its published ED25519 host key. Capture the key with SSH keyscan and compare the result against the provider's current fingerprint before trusting it. [localhost.run host-key verification](https://localhost.run/docs/security)
 
 The script uses a separate database in `.tooling/preview-deployment`, disables hosted AI, keeps the development app intact, and prints the sign-in URL and password-file location. Add `-LocalModelUrl`, `-LocalModelName`, and `-LocalModelKeyFile` to use an existing loopback runner. Keep the terminal and Windows host running. The URL may rotate and the free service can throttle uploads. The tunnel provider terminates HTTPS, so use public test recordings. Cloudflare lists 100 MB for Free proxy uploads. The local application retains its configured upload limit. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) · [Cloudflare upload limits](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/) · [localhost.run free tier](https://localhost.run/docs/free-tier)

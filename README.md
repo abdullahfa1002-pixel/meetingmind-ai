@@ -2,6 +2,8 @@
 
 **Turn Conversations into Actions.**
 
+[Open the MeetingMind AI beta](https://meetingmind-ai-tau.vercel.app/). The private workspace requires sign-in. See the [deployment guide](docs/DEPLOYMENT.md) for backend setup and availability.
+
 MeetingMind AI is a local application for intelligent meeting summarization and automated action item extraction using NLP and speech recognition. Meeting decisions and follow-ups often get buried in recordings. MeetingMind turns uploaded audio or video into a searchable, timestamped transcript, a meeting summary, and editable action items linked to their source.
 
 ## What you can do
