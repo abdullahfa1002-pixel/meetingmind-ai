@@ -149,7 +149,7 @@ def transcribe(path, language, settings, mode=None, timing=None, checkpoint=None
 
 def transcribe_with_model(path, language, model, beam=1, checkpoint=None, tuned_model=None):
     if language in {"auto", "mixed"}:
-        decoded = mixed_windows(path, model, beam, checkpoint, tuned_model)
+        decoded = mixed_windows(path, model, beam, checkpoint, tuned_model, language)
     else:
         stream, _ = model.transcribe(
             str(path), language=language, task="transcribe", vad_filter=True,
@@ -169,18 +169,31 @@ def transcribe_with_model(path, language, model, beam=1, checkpoint=None, tuned_
                 continue
             detected_languages[detected] = detected_languages.get(detected, 0) + (end - start)
             segments.append(dict(start=round(start, 3), end=round(end, 3),
-                                 text=segment.text.strip(), uncertain=uncertain))
+                                 text=segment.text.strip(), uncertain=uncertain, source_language=detected))
     if not segments:
         raise MediaError("No intelligible speech was detected in the recording.")
     joined = " ".join(item["text"] for item in segments)
     has_urdu = bool(URDU.search(joined))
     has_english = bool(re.search(r"[A-Za-z]{2,}", joined))
     dominant = max(detected_languages, key=detected_languages.get)
-    detected = "mixed" if has_urdu and has_english else "ur" if has_urdu else dominant
+    detected = language if language not in {"auto", "mixed"} else dominant
+    if language in {"auto", "mixed"} and set(detected_languages) <= {"en", "ur"}:
+        detected = "mixed" if has_urdu and has_english else "ur" if has_urdu else dominant
     return segments, detected
 
 
-def mixed_windows(path, model, beam, checkpoint, tuned_model=None):
+def bounded_segments(segments, duration):
+    result = []
+    for segment in segments:
+        start, end = (min(duration, max(0, segment[key])) for key in ("start", "end"))
+        if start < end:
+            result.append({**segment, "start": start, "end": end})
+    if not result:
+        raise MediaError("No intelligible speech was found within the recording.")
+    return result
+
+
+def mixed_windows(path, model, beam, checkpoint, tuned_model=None, language_hint="auto"):
     import numpy as np
     from faster_whisper.audio import decode_audio
     from faster_whisper.tokenizer import Tokenizer
@@ -217,9 +230,10 @@ def mixed_windows(path, model, beam, checkpoint, tuned_model=None):
         english = scores.get("en", 0)
         upper_english, lower_arabic = (0.88, 0.12) if tuned_model else (0.76, 0.20)
         ambiguous_urdu = english < upper_english and scores.get("ar", 0) >= lower_arabic and duration <= 4.0
-        primary = "ur" if detected == "hi" and scores.get("ur", 0) >= 0.015 else detected
+        regional = language_hint == "mixed" or detected in {"ur", "hi", "en"}
+        primary = "ur" if regional and detected == "hi" and scores.get("ur", 0) >= 0.015 else detected
         candidates = [primary]
-        if primary != "ur" and (ambiguous_urdu or urdu_score >= 0.085 or (english < 0.86 and duration <= 4.0)):
+        if regional and primary != "ur" and (ambiguous_urdu or urdu_score >= 0.085 or (english < 0.86 and duration <= 4.0)):
             candidates.append("ur")
         if primary != "en" and english >= 0.2:
             candidates.append("en")

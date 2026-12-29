@@ -1,11 +1,12 @@
 import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Download, Grid2X2, List, Pencil, Plus, Trash2, UploadCloud } from 'lucide-react'
-import { Link, useNavigate } from 'react-router-dom'
-import { api, BASE, contentTypes, dateLabel, get, outputLanguages, type Meeting, type Settings, today } from './api'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { api, BASE, contentTypes, dateLabel, get, outputLanguages, recordingFormats, type Meeting, type Settings, today } from './api'
 import { Badge, Busy, Empty, ErrorBox, Loading, MeetingLink, Modal, PageHead, useAction } from './components'
 
-const languages = [['auto', 'Auto detect / mixed Urdu–English'], ['en', 'English'], ['ur', 'Urdu']]
+const fallbackLanguages = [['auto', 'Detect automatically'], ['en', 'English'], ['ur', 'Urdu']]
+const languageOptions = (settings?: Settings) => settings?.source_languages?.map(({ id, label }) => [id, label]) ?? fallbackLanguages
 
 function Options({ values }: { values: readonly (readonly string[])[] }) {
   return <>{values.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</>
@@ -13,12 +14,14 @@ function Options({ values }: { values: readonly (readonly string[])[] }) {
 
 export function UploadPage() {
   const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<Settings>('/settings') })
-  const [file, setFile] = useState<File>()
+  const { state } = useLocation()
+  const [file, setFile] = useState<File | undefined>(() => state?.recordedFile instanceof File ? state.recordedFile : undefined)
   const [dragging, setDragging] = useState(false)
   const [progress, setProgress] = useState<number>()
   const action = useAction()
   const navigate = useNavigate()
-  const formats = '.mp3,.wav,.m4a,.mp4,.webm,.ogg,.flac,.aac,.mov,.mkv'
+  const formats = recordingFormats
+  const languages = languageOptions(settings.data)
   function choose(value?: File) {
     if (!value) return
     if (!formats.split(',').some(ext => value.name.toLowerCase().endsWith(ext))) {
@@ -74,6 +77,10 @@ export function UploadPage() {
 }
 
 export function HistoryPage() {
+  const location = new URLSearchParams(useLocation().search)
+  const recordings = location.get('view') === 'recordings'
+  const tool = location.get('tool')
+  const [content, setContent] = useState(location.get('type') ?? '')
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('')
   const [sort, setSort] = useState('newest')
@@ -84,18 +91,23 @@ export function HistoryPage() {
   const [dialog, setDialog] = useState<{ type: 'rename' | 'delete'; item: Meeting }>()
   const action = useAction()
   const params = new URLSearchParams({ q, status, sort, offset: String(offset) })
+  if (recordings) params.set('recorded', 'true')
+  if (content) params.set('content_type', content)
   if (start) params.set('start', start)
   if (end) params.set('end', end)
   const query = useQuery({ queryKey: ['meetings', params.toString()], queryFn: () => get<{ items: Meeting[]; more: boolean }>(`/meetings?${params}`),
     refetchInterval: 4000 })
   return <>
-    <PageHead title="Meetings" description="Browse your recordings and meeting reports.">
+    <PageHead title={recordings ? 'Recordings' : 'Meetings'} description={recordings ? 'Browse your uploaded audio and video.' : 'Browse your recordings and meeting reports.'}>
       <Link className="button primary" to="/upload"><Plus size={17} /> New meeting</Link>
     </PageHead>
     <div className="panel filters">
       <label>Search<input type="search" value={q} onChange={e => { setQ(e.target.value); setOffset(0) }} placeholder="Search meetings" /></label>
       <label>Status<select value={status} onChange={e => { setStatus(e.target.value); setOffset(0) }}>
         <option value="">All statuses</option>{['queued', 'running', 'ready', 'failed', 'cancelled', 'edited'].map(value => <option key={value}>{value}</option>)}</select></label>
+      <label>Content type<select value={content} onChange={e => { setContent(e.target.value); setOffset(0) }}>
+        <option value="">All types</option><Options values={contentTypes.filter(([value]) => value !== 'auto')} />
+      </select></label>
       <label>From<input type="date" value={start} onChange={e => { setStart(e.target.value); setOffset(0) }} /></label>
       <label>To<input type="date" value={end} onChange={e => { setEnd(e.target.value); setOffset(0) }} /></label>
       <label>Sort<select value={sort} onChange={e => { setSort(e.target.value); setOffset(0) }}>
@@ -109,6 +121,7 @@ export function HistoryPage() {
       {query.data.items.map(item => <article className="panel history-card" key={item.id}>
         <MeetingLink meeting={item} />
         <div className="actions">
+          {tool && ['study', 'assistant', 'generative'].includes(tool) && <Link className="button" to={`/meetings/${item.id}?tab=${tool}`}>Open {tool === 'generative' ? 'AI notes' : tool === 'study' ? 'study tools' : 'assistant'}</Link>}
           <button className="icon" title="Rename meeting" onClick={() => setDialog({ type: 'rename', item })}><Pencil size={16} /></button>
           <a className="button icon" title="Export PDF report" href={`${BASE}/meetings/${item.id}/export/pdf`}><Download size={16} /></a>
           <button className="icon" title="Delete meeting" onClick={() => setDialog({ type: 'delete', item })}><Trash2 size={16} /></button>
@@ -163,7 +176,7 @@ export function SettingsPage({ dark, toggle }: { dark: boolean; toggle: () => vo
       await action.run(() => api.put('/settings', Object.fromEntries(new FormData(event.currentTarget))), 'Settings saved')
     }}>
       <h2>Local AI models</h2><div className="form-grid">
-        <label>Default language<select name="language" defaultValue={settings.language === 'mixed' ? 'auto' : settings.language}><Options values={languages} /></select></label>
+        <label>Default language<select name="language" defaultValue={settings.language}><Options values={languageOptions(settings)} /></select></label>
         <label>Balanced Whisper model<select name="whisper_model" defaultValue={settings.whisper_model}>
           <Options values={['tiny', 'base', 'small', 'medium'].map(value => [value, value])} /></select></label>
         <label>Transcription device<select name="device" defaultValue={settings.device}><Options values={ [['cpu', 'CPU'], ['auto', 'Detect GPU'], ['cuda', 'NVIDIA CUDA']] } /></select>

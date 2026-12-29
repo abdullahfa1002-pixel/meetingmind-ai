@@ -26,4 +26,5 @@ COPY --from=frontend /build/dist frontend/dist/
 USER meetingmind
 EXPOSE 8000
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD python -c "import os, urllib.request as r; from urllib.parse import urlsplit; host=urlsplit(os.environ['MM_PUBLIC_ORIGIN']).hostname; r.urlopen(r.Request('http://127.0.0.1:'+os.environ['PORT']+'/api/v1/ready', headers={'Host':host}), timeout=3).close()"
 CMD ["sh", "-c", "exec uvicorn backend.app.main:app --host 0.0.0.0 --port \"$PORT\" --workers 1 --timeout-graceful-shutdown 20"]

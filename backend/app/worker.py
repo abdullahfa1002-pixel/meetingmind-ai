@@ -158,7 +158,7 @@ class Worker:
         meeting_id = meeting.id
         clip = folder / "audio.wav"
         name, beam = media.profile(settings, meeting.processing_mode)
-        config = digest(["whisper-v6", name, beam, meeting.requested_language, settings.device])
+        config = digest(["whisper-v7", name, beam, meeting.requested_language, settings.device])
         with self.sessions() as session:
             cached = session.scalar(select(Meeting).where(
                 Meeting.id != meeting_id, Meeting.media_hash == meeting.media_hash,
@@ -185,7 +185,7 @@ class Worker:
                     session.get(Meeting, meeting_id).duration = meeting.duration
         if cached_segments:
             self.stage(meeting_id, "Reusing transcription")
-            segments = [{key: item[key] for key in ("start", "end", "text", "uncertain")} for item in cached_segments]
+            segments = [{key: item[key] for key in ("start", "end", "text", "uncertain", "source_language")} for item in cached_segments]
             language = cached.language
             timings["transcription_cache_hit"] = True
         else:
@@ -200,6 +200,7 @@ class Worker:
             LOGGER.info("meeting=%s model_seconds=%s speech_seconds=%s", meeting_id,
                         timings.get("model_loading"), timings["speech_recognition"])
         with self.timed(meeting_id, "transcript_write", timings, "Saving original transcript"):
+            segments = media.bounded_segments(segments, meeting.duration)
             with self.sessions.begin() as session:
                 current = session.get(Meeting, meeting_id)
                 current.language, current.transcription_key = language, config
@@ -221,7 +222,8 @@ class Worker:
                                 topics=[item["term"] for item in keywords[:6]], highlights=highlights,
                                 questions=questions, next_meeting=upcoming, structured=structured, analysis_key=key))
             for segment in session.scalars(select(Segment).filter_by(meeting_id=meeting_id)):
-                segment.roman = romanize(segment.text, meeting.participants)
+                segment.roman = romanize(segment.text, meeting.participants) if (
+                    segment.source_language or meeting.language) in {"ur", "mixed", None} else segment.text
 
     def finish(self, meeting_id):
         with self.sessions.begin() as session:

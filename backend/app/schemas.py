@@ -2,12 +2,14 @@ from datetime import date as CalendarDate
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
+from .languages import SOURCE_LANGUAGES, SPEECH_LANGUAGES
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-Language = Literal["auto", "en", "ur", "mixed"]
+Language = Literal[*SOURCE_LANGUAGES]
 OutputLanguage = Literal["mixed", "roman", "en", "original"]
 ProcessingMode = Literal["fast", "balanced", "high"]
-ContentType = Literal["auto", "meeting", "lecture", "conversation"]
+ContentType = Literal["auto", "meeting", "lecture", "conversation", "interview", "podcast", "training", "seminar", "presentation"]
+GenerationLanguage = Literal["mixed", "roman", *SPEECH_LANGUAGES]
 Status = Literal["Pending", "In Progress", "Completed"]
 Priority = Literal["Low", "Normal", "High"]
 
@@ -55,7 +57,7 @@ class GenerationRequest(BaseModel):
     provider: Literal["groq", "gemini", "openai", "ollama", "local"]
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120,
                                             pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")] | None = None
-    language: Literal["mixed", "roman", "en"] = "mixed"
+    language: GenerationLanguage = "mixed"
     purpose: Literal["report", "assistant", "study"] = "report"
     allow_external: bool = False
     corrections: bool = False
@@ -65,6 +67,8 @@ class GenerationRequest(BaseModel):
                         "exam revision notes", "concept explanation", "true/false", "quiz"] = "short questions"
     count: int = Field(default=3, ge=1, le=20)
     difficulty: Literal["easy", "medium", "hard"] = "medium"
+    detail: Literal["concise", "standard", "detailed"] = "standard"
+    complexity: Literal["plain", "standard", "technical"] = "standard"
     previous_id: int | None = Field(default=None, ge=1)
     retry_missing: bool = False
 

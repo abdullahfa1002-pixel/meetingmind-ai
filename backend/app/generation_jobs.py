@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import replace
 from time import perf_counter
 
 from sqlalchemy import select
@@ -89,6 +90,11 @@ def perform(worker, identifier):
             raise ProviderError("The transcript changed. Generate a new report from the current text.")
         config = run.config
         provider = configure(config["provider"], config["model"], consent=run.consent)
+        detail = {"concise": "Use concise wording.", "detailed": "Include detail supported by the cited material."}
+        complexity = {"plain": "Explain in plain language.", "technical": "Use precise technical language suited to the source."}
+        style = " ".join(filter(None, (detail.get(config.get("detail")), complexity.get(config.get("complexity")))))
+        if style:
+            provider = replace(provider, style=f"\nWriting preferences: {style}")
         if provider.name == "local":
             with generation_trace.timed("provider_check", stage="Checking provider connection"):
                 models = discover(provider.name)["models"]
@@ -125,9 +131,9 @@ def perform(worker, identifier):
         purpose, language = config["purpose"], config["language"]
         if purpose == "report":
             result = generative.report(provider, evidence, language, config["content_type"],
-                                       config["corrections"], list(run.partial), checkpoint)
+                                       config["corrections"], list(run.partial), checkpoint, focus=config.get("prompt", ""))
             usable = bool(result["topics"])
-            partial = bool(result["coverage"]["uncited_windows"] or not result["overview"])
+            partial = bool(result["coverage"]["uncited_windows"] or result["overview_origin"] != "generated")
         else:
             topic = config["prompt"]
             query = topic
@@ -141,7 +147,8 @@ def perform(worker, identifier):
             if purpose == "assistant":
                 result = generative.answer(provider, sources, topic, language, method, config["general_knowledge"], earlier)
                 checkpoint(1, 1, [])
-                usable = bool(result["answer"] or result.get("general_knowledge") or result.get("extractive_evidence"))
+                usable = bool(result["answer"] or result.get("general_knowledge") or result.get("extractive_evidence")
+                              or result.get("limitation"))
             else:
                 result = generative.study(provider, sources, config["study_kind"], topic, language, method, count=count,
                     difficulty=config.get("difficulty", "medium"), full_evidence=evidence, previous=run.partial,

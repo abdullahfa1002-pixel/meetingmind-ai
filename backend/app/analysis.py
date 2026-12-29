@@ -65,7 +65,8 @@ def sentences(segments, participants=()):
             if sentence.strip():
                 yield {
                     "segment_id": segment["id"], "start": segment["start"],
-                    "end": segment["end"], "text": romanize(sentence.strip(), participants),
+                    "end": segment["end"], "text": (romanize(sentence.strip(), participants)
+                        if segment.get("source_language") in {"ur", "mixed", None} else sentence.strip()),
                     "original": sentence.strip(), "ordinal": segment.get("ordinal", segment["id"]),
                     "uncertain": bool(segment.get("uncertain")),
                 }

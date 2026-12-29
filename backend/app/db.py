@@ -53,6 +53,7 @@ class Segment(MeetingRecord, Base):
     end: Mapped[float]
     text: Mapped[str]
     roman: Mapped[str | None]
+    source_language: Mapped[str | None]
     uncertain: Mapped[bool] = mapped_column(default=False)
 
 
@@ -168,7 +169,7 @@ def initialize(directory: Path):
         "meetings": {"processing_mode": "TEXT NOT NULL DEFAULT 'balanced'", "content_type": "TEXT NOT NULL DEFAULT 'auto'",
                      "output_language": "TEXT NOT NULL DEFAULT 'mixed'", "media_hash": "TEXT",
                      "transcription_key": "TEXT"},
-        "transcript_segments": {"roman": "TEXT", "uncertain": "BOOLEAN NOT NULL DEFAULT 0"},
+        "transcript_segments": {"roman": "TEXT", "source_language": "TEXT", "uncertain": "BOOLEAN NOT NULL DEFAULT 0"},
         "meeting_summaries": {"structured": "JSON", "analysis_key": "TEXT"},
         "action_items": {"start_date": "DATE", "start_text": "TEXT"},
         "processing_jobs": {"started_at": "TEXT", "elapsed": "FLOAT NOT NULL DEFAULT 0",

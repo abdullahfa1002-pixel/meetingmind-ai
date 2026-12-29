@@ -12,7 +12,7 @@ type Proposal = { original_phrase: string; replacement: string; corrected: strin
 type Card = { question: string; answer: string; choices: string[]; sources: Evidence[];
   answer_index?: number | null; explanation?: string; difficulty?: string; topic?: string; origin?: string }
 type Result = {
-  title?: string; overview?: Passage[]; topics?: { title: string; notes: Note[] }[];
+  title?: string; overview?: Passage[]; overview_origin?: string; topics?: { title: string; notes: Note[] }[];
   corrections?: Proposal[]; answer?: string; general_knowledge?: string; sources?: Evidence[];
   retrieval?: string; cards?: Card[];
   requested?: number; limitation?: string; extractive_evidence?: Evidence[];
@@ -30,7 +30,7 @@ type Generation = {
     backend_peak_sample_mib: number; runner_peak_sample_mib: number };
 }
 
-const languages = [['mixed', 'Original mixed language'], ['roman', 'Roman Urdu'], ['en', 'English']]
+const baseLanguages = [['mixed', 'Original mixed language'], ['roman', 'Roman Urdu'], ['en', 'English']]
 const studyTypes = ['mcq', 'short questions', 'long questions', 'flashcards', 'true/false', 'exam revision notes',
   'concept explanation', 'quiz']
 const busy = (state: string) => ['queued', 'running'].includes(state)
@@ -43,9 +43,9 @@ export function generationPreference() {
   }
 }
 
-export function Intelligence({ path, policy, purpose, ready, seek, suggestions = [] }: {
+export function Intelligence({ path, policy, purpose, ready, seek, suggestions = [], sourceLanguage }: {
   path: string; policy: OutputLanguage; purpose: Purpose; ready: boolean;
-  seek: (item: Evidence) => void; suggestions?: string[];
+  seek: (item: Evidence) => void; suggestions?: string[]; sourceLanguage?: string | null;
 }) {
   const [providerId, setProviderId] = useState(() => generationPreference()?.provider || '')
   const [modelOverride, setModelOverride] = useState(() => generationPreference()?.model || '')
@@ -57,12 +57,18 @@ export function Intelligence({ path, policy, purpose, ready, seek, suggestions =
   const [studyKind, setStudyKind] = useState(studyTypes[0])
   const [count, setCount] = useState(5)
   const [difficulty, setDifficulty] = useState('medium')
+  const [detailLevel, setDetailLevel] = useState('standard')
+  const [complexity, setComplexity] = useState('standard')
   const [followup, setFollowup] = useState<number>()
   const [selected, setSelected] = useState<number>()
   const action = useAction()
   const endpoint = `${path}/generations`
   const providers = useQuery({ queryKey: ['generation-providers'], queryFn: () => get<Provider[]>('/generation/providers') })
   const provider = providers.data?.find(item => item.id === providerId)
+  const languageSettings = useQuery({ queryKey: ['generation-language-options'],
+    queryFn: () => get<{ generation_languages?: { id: string; label: string }[] }>('/settings') })
+  const languages = [...baseLanguages, ...(languageSettings.data?.generation_languages ?? [])
+    .filter(item => item.id !== 'en').map(item => [item.id, item.label])]
   useEffect(() => {
     try { localStorage.setItem('meetingmind.generation', JSON.stringify({ provider: providerId, model: modelOverride })) }
     catch { /* The current tab still retains its selection when browser storage is unavailable. */ }
@@ -78,14 +84,15 @@ export function Intelligence({ path, policy, purpose, ready, seek, suggestions =
     queryFn: () => get<Generation>(`${endpoint}/${id}`),
     refetchInterval: query => query.state.data && busy(query.state.data.status) ? 1400 : false })
   const run = detail.data
-  const language = languageOverride || (policy === 'original' ? 'mixed' : policy)
+  const language = languageOverride || (sourceLanguage && !['en', 'ur', 'mixed'].includes(sourceLanguage)
+    && languages.some(([code]) => code === sourceLanguage) ? sourceLanguage : policy === 'original' ? 'mixed' : policy)
   const title = { report: 'Generative notes', assistant: 'Generative assistant', study: 'Generative study tools' }[purpose]
 
   async function submit() {
     const response = await action.run(() => api.post<Generation>(endpoint, {
       provider: providerId, model: modelOverride.trim() || null, purpose, language, allow_external: consent,
       corrections: purpose === 'report' && corrections, general_knowledge: purpose === 'assistant' && general,
-      prompt, study_kind: studyKind, count, difficulty, previous_id: followup ?? null,
+      prompt, study_kind: studyKind, count, difficulty, detail: detailLevel, complexity, previous_id: followup ?? null,
     }), undefined, false)
     setConsent(false)
     if (response) {
@@ -121,6 +128,14 @@ export function Intelligence({ path, policy, purpose, ready, seek, suggestions =
           setLanguageOverride(event.target.value)
           setConsent(false)
         }}>{languages.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        {purpose !== 'study' && <>
+          <label>Length<select value={detailLevel} onChange={event => { setDetailLevel(event.target.value); setConsent(false) }}>
+            <option value="concise">Concise</option><option value="standard">Standard</option><option value="detailed">Detailed</option>
+          </select></label>
+          <label>Explanation style<select value={complexity} onChange={event => { setComplexity(event.target.value); setConsent(false) }}>
+            <option value="plain">Plain language</option><option value="standard">Standard</option><option value="technical">Technical</option>
+          </select></label>
+        </>}
         {purpose === 'study' && <label>Study activity<select value={studyKind} onChange={event => {
           setStudyKind(event.target.value)
           setConsent(false)
@@ -143,9 +158,9 @@ export function Intelligence({ path, policy, purpose, ready, seek, suggestions =
         {connection.data && <span role="status">Connected · {connection.data.models.length} models</span>}
         {connection.error && <ErrorBox error={connection.error} />}
       </div>}
-      {purpose !== 'report' && <label>{purpose === 'assistant' ? 'Question' : 'Focus topic (optional)'}
+      <label>{purpose === 'assistant' ? 'Question' : 'Focus topic (optional)'}
         <input required={purpose === 'assistant'} minLength={purpose === 'assistant' ? 3 : undefined} maxLength={1000}
-          value={prompt} onChange={event => { setPrompt(event.target.value); setConsent(false) }} /></label>}
+          value={prompt} onChange={event => { setPrompt(event.target.value); setConsent(false) }} /></label>
       {followup && <p>Following up on saved answer {followup} <button type="button" onClick={() => {
         setFollowup(undefined)
         setConsent(false)
@@ -202,6 +217,7 @@ export function Intelligence({ path, policy, purpose, ready, seek, suggestions =
         }}>Ask a follow-up</button>}
         {purpose === 'study' && !!run.result?.cards?.length && <>
           <a className="button" href={`${BASE}${endpoint}/${run.id}/study.csv`}>Export CSV</a>
+          <a className="button" href={`${BASE}${path}/export/pdf?study_run=${run.id}&output_language=${policy}`}>Export study PDF</a>
           <button onClick={() => void action.run(async () => {
             await navigator.clipboard.writeText(run.result?.cards?.map(card =>
               [card.question, ...card.choices, card.answer, card.explanation].filter(Boolean).join('\n')).join('\n\n') || '')
@@ -256,6 +272,7 @@ function GeneratedContent({ result, seek, quiz }: { result: Result; seek: (item:
         </li>)}</ul></div>)}
     </details>}
     {result.overview?.length === 0 && <p className="notice">The final overview did not pass validation. The available topic notes follow.</p>}
+    {result.overview_origin === 'validated_note_selection' && <p className="notice">Overview assembled from validated topic notes. The synthesized overview did not pass evidence checks.</p>}
     {result.overview?.map((item, index) => <div key={index}>{block(item.paragraph, item.sources)}</div>)}
     {result.topics?.map((topic, index) => <section key={index} className="panel stack compact">
       <h3 dir="auto">{topic.title}</h3>

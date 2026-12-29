@@ -33,6 +33,15 @@ def words(text):
 
 
 def detect_type(evidence):
+    for kind, pattern in (
+        ("interview", r"\b(?:job interview|interview questions|welcome to the interview)\b"),
+        ("podcast", r"\b(?:welcome to (?:the|our) podcast|podcast episode)\b"),
+        ("training", r"\b(?:welcome to (?:the|this) training|training session)\b"),
+        ("seminar", r"\b(?:welcome to (?:the|this) seminar|today.s seminar)\b"),
+        ("presentation", r"\b(?:welcome to (?:the|this|my) presentation|next slide)\b"),
+    ):
+        if any(re.search(pattern, item["text"], re.I) for item in evidence[:10]):
+            return kind
     lecture = sum(bool(LECTURE.search(item["text"])) for item in evidence)
     meeting = sum(bool(MEETING.search(item["text"])) for item in evidence)
     if lecture >= 3 and lecture >= meeting:
@@ -122,7 +131,7 @@ def natural_list(values):
 
 def overview(content_type, topics, groups, decisions, actions, upcoming, progression):
     labels = {"lecture": "The lecture", "meeting": "The meeting", "conversation": "The conversation"}
-    subject = labels[content_type]
+    subject = labels.get(content_type, f"The {content_type}")
     opening = (f"{subject} covers {natural_list(topics)}." if topics else
                f"{subject} is organized chronologically in the report.")
     if len(progression) == 3:
@@ -186,6 +195,12 @@ def compile_report(evidence, decisions, questions, upcoming, mode, checkpoint=la
                 progression.append(representative)
     if content_type == "lecture" and not categories["takeaways"]:
         categories["takeaways"] = unique([*categories["definitions"][:3], *categories["explanations"][:3], *quick])[:8]
+    interview_exchanges = []
+    if content_type == "interview":
+        for index, item in enumerate(evidence[:-1]):
+            following = evidence[index + 1]
+            if item["text"].endswith(("?", "؟")) and not following["text"].endswith(("?", "؟")):
+                interview_exchanges.extend((item, following))
     return {
         "quick": quick, "sections": sections, "discussion": unique(evidence),
         "content_type": content_type, "topics": topics, "title": topics[0].capitalize() if topics else None,
@@ -196,6 +211,7 @@ def compile_report(evidence, decisions, questions, upcoming, mode, checkpoint=la
         "solutions": unique(item for item in evidence if SOLUTIONS.search(item["text"])),
         "conclusions": unique(item for item in evidence if CONCLUSIONS.search(item["text"])),
         "questions": unique(questions), "next_meeting": unique(upcoming),
+        "interview_exchanges": unique(interview_exchanges),
         "coverage": {"chunks": len(sections), "covered_segments": len(covered),
                      "total_segments": len({item["ordinal"] for item in evidence})},
         "profile": mode,

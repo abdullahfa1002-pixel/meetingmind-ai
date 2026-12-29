@@ -5,7 +5,8 @@ import shutil
 from asyncio import to_thread
 from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from threading import RLock
 from time import perf_counter
@@ -18,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import defer
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -25,6 +27,7 @@ from . import demo, generation_jobs, generative, language as output, minutes, pr
 from .db import (MAX_UPLOAD, STORAGE, Chat, Decision, Generation, Job, Keyword, Meeting, Segment, Settings,
                  Summary, Task, initialize, record)
 from .deployment import Deployment
+from .languages import SPEECH_LANGUAGES, URDU_VIEWS, source_options
 from .media import SUPPORTED, cpu_threads
 from .resources import under_memory_pressure
 from .schemas import (ContentType, GenerationRequest, GenerationRetry, MeetingInput, OutputLanguage, ProcessingMode, Question, Rename, SettingsInput,
@@ -70,6 +73,7 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
     async def lifespan(app):
         app.state.sessions = initialize(storage)
         worker = Worker(app.state.sessions, storage, lock)
+        app.state.worker = worker
         if run_worker:
             worker.start()
         try:
@@ -88,7 +92,7 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
         path = request.url.path
         if request.method in {"POST", "PUT", "DELETE", "PATCH"} and origin and origin not in deployment.origins:
             return JSONResponse({"detail": "Request origin is not allowed."}, 403)
-        if private and path.startswith("/api/") and path != f"{PREFIX}/health" and not deployment.signed_in(request):
+        if private and path.startswith("/api/") and path not in {f"{PREFIX}/health", f"{PREFIX}/ready"} and not deployment.signed_in(request):
             return JSONResponse({"detail": "Sign in to the private MeetingMind workspace."}, 401,
                                 headers={"Cache-Control": "no-store"})
         if request.method == "POST" and path.rstrip("/") == f"{PREFIX}/meetings":
@@ -121,6 +125,8 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
 
     def render(meeting, data, policy=None):
         selected = policy or meeting.output_language
+        if meeting.language and meeting.language not in URDU_VIEWS and selected != "original":
+            selected = "original"
         try:
             translations = output.translate(output.translation_texts(data), storage / meeting.id) if selected == "en" else {}
         except (ImportError, OSError, RuntimeError, ValueError) as error:
@@ -128,14 +134,40 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
             raise HTTPException(503, "English translation is unavailable. Check the local model setup or choose Roman Urdu.") from error
         return output.present(data, selected, translations, meeting.participants)
 
+    def workspace_services(request):
+        try:
+            with request.app.state.sessions() as session:
+                database = "connected" if session.scalar(select(Settings.id).limit(1)) is not None else "unavailable"
+        except SQLAlchemyError:
+            recording_log.warning("Workspace readiness database probe failed")
+            database = "unavailable"
+        worker = "disabled" if not run_worker else "running" if request.app.state.worker.thread.is_alive() else "unavailable"
+        return database, worker
+
+    recording_log = logging.getLogger(__name__)
+
     @app.get(f"{PREFIX}/health")
-    def health():
-        return {"status": "ok"}
+    @app.get(f"{PREFIX}/ready")
+    def health(request: Request):
+        database, worker = workspace_services(request)
+        ready = database == "connected" and worker != "unavailable"
+        return JSONResponse({"status": "ok" if ready else "unavailable"}, status_code=200 if ready else 503,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get(f"{PREFIX}/services")
+    def services(request: Request):
+        database, worker = workspace_services(request)
+        installed = shutil.which("ffmpeg") and shutil.which("ffprobe") and find_spec("faster_whisper")
+        configured = any(item["configured"] for item in providers.catalog() if item["id"] != "ollama"
+                         or os.getenv("MM_OLLAMA_URL"))
+        return {"database": database, "worker": worker, "transcription": "installed" if installed else "unavailable",
+                "generation": "configured · unverified" if configured else "not configured"}
 
     @app.get(f"{PREFIX}/settings")
     def settings(session=Depends(get_session)):
         return {**record(get_settings(session)), "storage": str(storage), "max_upload": max_upload,
-                "cpu_threads": cpu_threads()}
+                "cpu_threads": cpu_threads(), "source_languages": source_options(),
+                "generation_languages": [{"id": key, "label": label} for key, label in SPEECH_LANGUAGES.items()]}
 
     @app.put(f"{PREFIX}/settings")
     def save_settings(body: SettingsInput, session=Depends(get_session)):
@@ -149,6 +181,10 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
     def dashboard(session=Depends(get_session)):
         total, duration = session.execute(select(func.count(Meeting.id), func.sum(Meeting.duration))).one()
         counts = dict(session.execute(select(Task.status, func.count()).group_by(Task.status)).all())
+        recordings, recorded_duration = session.execute(select(
+            func.count(Meeting.id), func.sum(Meeting.duration)).where(Meeting.media.is_not(None))).one()
+        extracted = dict(session.execute(select(Task.status, func.count()).where(
+            Task.generated.is_(True)).group_by(Task.status)).all())
         newest = session.execute(select(Meeting, Job).join(Job).order_by(
             Meeting.created_at.desc(), Meeting.id).limit(5)).all()
         months = Counter()
@@ -162,16 +198,56 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
             activity.append({"month": key, "count": months[key]})
         upcoming = session.scalars(select(Task).where(Task.deadline >= today, Task.status != "Completed")
                                    .order_by(Task.deadline, Task.id).limit(5)).all()
+        monday = today - timedelta(days=today.weekday())
+        daily = dict(session.execute(select(Meeting.date, func.sum(Meeting.duration)).where(
+            Meeting.date.between(monday, today), Meeting.demo.is_(False)).group_by(Meeting.date)).all())
+        job_counts = dict(session.execute(select(Job.status, func.count()).join(Meeting).where(
+            Meeting.media.is_not(None)).group_by(Job.status)).all())
+        language_counts = dict(session.execute(select(Meeting.language, func.count()).where(
+            Meeting.media.is_not(None), Meeting.language.is_not(None)).group_by(Meeting.language)).all())
+        category = func.coalesce(Summary.structured["content_type"].as_string(), Meeting.content_type)
+        categories = dict(session.execute(select(category, func.count()).select_from(Meeting).outerjoin(
+            Summary, Meeting.id == Summary.meeting_id).where(Meeting.media.is_not(None)).group_by(category)).all())
+        processing = [dict(title=item.title, seconds=(job.timings or {}).get("speech_recognition"))
+                      for item, job in reversed(newest) if item.media and (job.timings or {}).get("speech_recognition") is not None]
         return dict(total=total, duration=duration or 0, counts=counts, activity=activity,
+                    recordings=recordings, recorded_duration=recorded_duration or 0, extracted=extracted,
+                    summary_count=session.scalar(select(func.count(Summary.id)).join(Meeting).where(Meeting.demo.is_(False))),
+                    job_counts=job_counts, language_counts=language_counts, categories=categories, processing=processing,
+                    week=[daily.get(monday + timedelta(days=offset), 0) or 0 for offset in range(7)],
                     recent=[{**record(item), "job": record(job)} for item, job in newest],
                     upcoming=[record(item) for item in upcoming])
 
+    @app.get(f"{PREFIX}/dashboard/search")
+    def dashboard_search(q: str = Query(min_length=2, max_length=100), session=Depends(get_session)):
+        term = q.strip()
+        if len(term) < 2:
+            return []
+        matches = []
+        for model, field, tab, label in (
+            (Meeting, Meeting.title, "overview", "Meeting"),
+            (Segment, Segment.text, "transcript", "Transcript"),
+            (Decision, Decision.evidence["text"].as_string(), "decisions", "Decision"),
+            (Task, Task.title, "tasks", "Task"),
+        ):
+            for item, title in session.execute(select(model, field).where(
+                    field.icontains(term, autoescape=True)).order_by(model.id.desc()).limit(4)):
+                matches.append(dict(id=str(item.id), title=title, label=label, tab=tab,
+                                    meeting_id=item.id if model is Meeting else item.meeting_id))
+        return matches
+
     @app.get(f"{PREFIX}/meetings")
     def meetings(q: str = "", status: str = "", start: date | None = None, end: date | None = None,
+                 recorded: bool = False, content_type: ContentType | None = None,
                  sort: Literal["newest", "oldest", "duration"] = "newest",
                  offset: int = Query(0, ge=0), limit: int = Query(24, ge=1, le=100),
                  session=Depends(get_session)):
         statement = select(Meeting, Job).join(Job)
+        if recorded:
+            statement = statement.where(Meeting.media.is_not(None))
+        if content_type:
+            statement = statement.outerjoin(Summary, Meeting.id == Summary.meeting_id).where(
+                func.coalesce(Summary.structured["content_type"].as_string(), Meeting.content_type) == content_type)
         if q:
             statement = statement.where(Meeting.title.icontains(q, autoescape=True))
         if status:
@@ -313,8 +389,6 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
                 config.update(study_kind="", count=0, difficulty="")
             if body.purpose != "assistant":
                 config["previous_id"] = None
-            if body.purpose == "report":
-                config["prompt"] = ""
             revision = generation_jobs.fingerprint(segments)
             if config["previous_id"]:
                 previous = session.get(Generation, config["previous_id"])
@@ -667,6 +741,7 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
     def export(meeting_id: str, format: Literal["pdf", "txt", "srt", "csv", "minutes"],
                output_language: OutputLanguage | None = None, include_transcript: bool = False,
                view: Literal["quick", "detailed", "complete"] = "complete",
+               study_run: int | None = None,
                session=Depends(get_session)):
         meeting = require(session, Meeting, meeting_id)
         if format in {"pdf", "minutes"}:
@@ -679,7 +754,14 @@ def create_app(storage=STORAGE, run_worker=True, max_upload=MAX_UPLOAD):
                 "transcript": transcript(session, meeting_id) if include_transcript else [],
             }, output_language)
             if format == "pdf":
-                content = reports.pdf(meeting, **report)
+                cards = []
+                if study_run is not None:
+                    _, run = meeting_generation(session, meeting_id, study_run)
+                    if (run.config["purpose"] != "study" or run.status not in {"partial", "ready"} or
+                            run.revision != generation_jobs.fingerprint(transcript(session, meeting_id))):
+                        raise HTTPException(409, "Select study materials generated from the current transcript.")
+                    cards = (run.result or {}).get("cards", [])
+                content = reports.pdf(meeting, **report, view=view, study_cards=cards)
                 mime = "application/pdf"
             else:
                 content = reports.minutes_text(meeting, **report, view=view)

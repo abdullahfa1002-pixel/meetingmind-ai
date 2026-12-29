@@ -116,6 +116,7 @@ class Provider:
     url: str
     key: str = field(default="", repr=False)
     native_ollama: bool = False
+    style: str = ""
 
     @property
     def cloud(self):
@@ -123,7 +124,7 @@ class Provider:
 
     def generate(self, system, user, tokens=600, schema=None):
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        messages = [{"role": "system", "content": system + self.style}, {"role": "user", "content": user}]
         payload = {"model": self.model, "messages": messages, "stream": False}
         if self.native_ollama:
             payload.update(format=schema or "json", keep_alive="30s",

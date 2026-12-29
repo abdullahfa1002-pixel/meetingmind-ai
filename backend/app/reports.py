@@ -13,6 +13,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Flowable, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
 from .roman import URDU
+from .languages import SPEECH_LANGUAGES
 
 
 def timestamp(seconds, srt=False):
@@ -58,6 +59,8 @@ def sections(summary, decisions, transcript):
                 for label, field in [("Definitions", "definitions"), ("Explanations", "explanations"),
                                      ("Examples", "examples"), ("Revision notes and key takeaways", "takeaways")]:
                     yield label, quoted(structured.get(field, []))
+            if kind == "interview":
+                yield "Interview questions and responses", quoted(structured.get("interview_exchanges", []))
             yield "Complete discussion", quoted(structured["discussion"])
             yield "Problems and unresolved issues", quoted(structured["problems"])
             yield "Proposed solutions", quoted(structured["solutions"])
@@ -154,15 +157,18 @@ class ScriptParagraph(Flowable):
             baseline -= self.style.leading
 
 
-def pdf(meeting, summary, tasks, decisions, transcript=()):
+def pdf(meeting, summary, tasks, decisions, transcript=(), view="complete", study_cards=()):
     output = io.BytesIO()
     styles = getSampleStyleSheet()
     font = os.getenv("MM_PDF_FONT")
     if font and "MeetingMindBody" not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont("MeetingMindBody", font))
-    if font:
-        styles["BodyText"].fontName = "MeetingMindBody"
-        styles["Title"].fontName = "MeetingMindBody"
+    body_font = "MeetingMindBody" if font else script_font(None)
+    if body_font:
+        styles["BodyText"].fontName = body_font
+        styles["Title"].fontName = body_font
+    styles["BodyText"].leading = 14
+    styles["Title"].textColor = colors.HexColor("#201638")
     styles["Heading2"].textColor = colors.HexColor("#5044ad")
 
     def paragraph(value, style="BodyText"):
@@ -171,14 +177,19 @@ def pdf(meeting, summary, tasks, decisions, transcript=()):
                 return ScriptParagraph(str(value), styles[style], name)
         return Paragraph(escape(str(value)).replace("\n", "<br/>"), styles[style])
 
-    document = SimpleDocTemplate(output, title=meeting.title, author="MeetingMind AI")
-    story = [paragraph("MeetingMind AI · Meeting report", "Heading2"), paragraph(meeting.title, "Title"),
+    document = SimpleDocTemplate(output, title=meeting.title, author="MeetingMind AI",
+                                 subject=f"{view.capitalize()} recording report", topMargin=58, bottomMargin=60)
+    story = [paragraph(f"MeetingMind AI · {view.capitalize()} report", "Heading2"), paragraph(meeting.title, "Title"),
              paragraph(f"{meeting.date}  |  {timestamp(meeting.duration)}  |  "
-                       f"{ {'en': 'English', 'ur': 'Urdu', 'mixed': 'Mixed languages'}.get(meeting.language, meeting.language or 'Unknown') }"
+                            f"{ {**SPEECH_LANGUAGES, 'mixed': 'Mixed languages'}.get(meeting.language, meeting.language or 'Unknown') }"
                        f"  |  Generated {date.today()}")]
     if meeting.demo:
         story.append(paragraph("Demo meeting · illustrative data"))
     for heading, items in sections(summary, decisions, transcript):
+        if view == "quick" and heading not in {"Quick summary", "Key decisions", "Complete transcript"}:
+            continue
+        if view == "detailed" and heading == "Complete discussion":
+            continue
         if items:
             story.extend([Spacer(1, 8), paragraph(heading, "Heading2")])
             story.extend(paragraph(item) for item in items)
@@ -200,9 +211,23 @@ def pdf(meeting, summary, tasks, decisions, transcript=()):
         story.append(table)
     elif show_tasks:
         story.append(paragraph("No action items recorded"))
+    if study_cards:
+        story.extend([Spacer(1, 12), paragraph("Study material", "Heading2")])
+        for card in study_cards:
+            story.append(paragraph(card["question"]))
+            story.extend(paragraph(choice) for choice in card.get("choices", []))
+            story.append(paragraph(f"Answer · {card['answer']}"))
+            if card.get("explanation"):
+                story.append(paragraph(card["explanation"]))
+            sources = ", ".join(timestamp(source["start"]) for source in card.get("sources", []))
+            if sources:
+                story.append(paragraph(f"Transcript sources · {sources}"))
+            story.append(Spacer(1, 7))
 
     def footer(canvas, doc):
         canvas.setFont("Helvetica", 9)
+        canvas.setStrokeColor(colors.HexColor("#d9d4e8"))
+        canvas.line(72, 47, doc.pagesize[0] - 72, 47)
         canvas.drawRightString(doc.pagesize[0] - 72, 36, f"MeetingMind AI  /  {doc.page}")
 
     document.build(story, onFirstPage=footer, onLaterPages=footer)

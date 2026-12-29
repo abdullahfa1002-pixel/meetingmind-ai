@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, StrictInt, ValidationError
 from . import concepts, retrieval, generation_trace as trace
 from .providers import InvalidOutput, ProviderError
 from .roman import romanize
+from .languages import SPEECH_LANGUAGES
 
 VERSION = 6
 AUXILIARY_VERSION = 2
@@ -23,6 +24,10 @@ LANGUAGES = {
               "Use the lecture evidence for the actual content. Sirf heading ya lafzon ki list mat likho."),
     "mixed": "Keep the speaker's English ideas in English and express Urdu ideas in natural Pakistani Roman Urdu.",
 }
+LANGUAGES.update({
+    code: f"Write in {name}. Keep names, technical terms, numbers and dates faithful to the transcript."
+    for code, name in SPEECH_LANGUAGES.items() if code not in LANGUAGES
+})
 KINDS = {"concept", "definition", "example", "comparison", "revision", "question", "takeaway", "decision", "action"}
 WORD = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 NUMBER = re.compile(r"(?<!\w)\d+(?:[.,:\-/]\d+)*(?!\w)")
@@ -50,7 +55,8 @@ CORRECTION_SCHEMA = object_schema(source_id=INTEGER, original_phrase=STRING, rep
 def as_evidence(segments, participants=()):
     return [
         {"segment_id": item["id"], "start": item["start"], "end": item["end"],
-         "text": item.get("roman") or romanize(item["text"], participants),
+         "text": item.get("roman") or (romanize(item["text"], participants)
+             if item.get("source_language") in {"ur", "mixed", None} else item["text"]),
          "original": item["text"], "uncertain": bool(item.get("uncertain"))}
         for item in segments if item["text"].strip()
     ]
@@ -317,9 +323,11 @@ def corrections_from(data, available):
     return proposals
 
 
-def summarize_window(provider, window, language, kind, corrections, *, compact=False, grouped=False):
+def summarize_window(provider, window, language, kind, corrections, *, compact=False, grouped=False, focus=""):
     candidates = concepts.rank(window, limit=2)
     focus_hint = "\nPossible source terms: " + ", ".join(item["term"] for item in candidates) if candidates else ""
+    if focus:
+        focus_hint += f"\nRequested topic (a label only): {focus}. Keep other significant material when present."
     if compact:
         support = {item["evidence"]["segment_id"] for item in candidates}
         centers = [index for index, item in enumerate(window) if item["segment_id"] in support]
@@ -470,8 +478,9 @@ def compact_passages(chunks):
     return list(excerpts.values())
 
 
-def report(provider, evidence, language, kind, corrections, completed, checkpoint):
+def report(provider, evidence, language, kind, corrections, completed, checkpoint, *, focus=""):
     chunks = list(windows(evidence, limit=800 if corrections else 940))
+    preferences = {"focus": focus[:120]} if focus else {}
     group_size = 3 if getattr(provider, "name", None) in {"local", "ollama"} and not corrections and len(chunks) > 5 else 1
     for index in range(0, len(chunks), group_size):
         end = min(len(chunks), index + group_size)
@@ -483,15 +492,15 @@ def report(provider, evidence, language, kind, corrections, completed, checkpoin
         window = compact_passages(original) if grouped else original[0]
         try:
             if grouped:
-                result = summarize_window(provider, window, language, kind, corrections, grouped=True)
+                result = summarize_window(provider, window, language, kind, corrections, grouped=True, **preferences)
             else:
-                result = summarize_window(provider, window, language, kind, corrections)
+                result = summarize_window(provider, window, language, kind, corrections, **preferences)
         except InvalidOutput:
             result = {"notes": [], "corrections": [], "invalid_response": True}
         if not result["notes"]:
             try:
                 with trace.timed("repair", stage="Repairing response"):
-                    retry = summarize_window(provider, window, language, kind, corrections, compact=True)
+                    retry = summarize_window(provider, window, language, kind, corrections, compact=True, **preferences)
                 retry["corrections"] = result["corrections"] + retry["corrections"]
                 result = retry
             except InvalidOutput:
@@ -510,6 +519,12 @@ def report(provider, evidence, language, kind, corrections, completed, checkpoin
     for proposal in (item for chunk in completed for item in chunk["corrections"]):
         corrections_by_source.setdefault((proposal["source"]["segment_id"], proposal["original_phrase"].casefold()), proposal)
     notes = [note for group in groups for note in group["notes"]]
+    overview_origin = "generated" if overview else "none"
+    if not overview and notes:
+        ordered = sorted(notes, key=lambda note: note["sources"][0]["start"])
+        chosen = sorted({0, len(ordered)//2, len(ordered)-1})
+        overview = [{"paragraph": ordered[index]["paragraph"], "sources": ordered[index]["sources"]} for index in chosen]
+        overview_origin = "validated_note_selection"
     cited_ids = {source["segment_id"] for note in notes for source in note["sources"]}
     unrepresented = [{"start": chunk[0]["start"], "end": chunk[-1]["end"]} for chunk in chunks
                      if not any(item["segment_id"] in cited_ids for item in chunk)]
@@ -518,7 +533,7 @@ def report(provider, evidence, language, kind, corrections, completed, checkpoin
     index = topic_index(evidence)
     excerpts = [dict(term=entry["term"], source=entry["evidence"], section=entry["section"]) for entry in index]
     return {"title": title or (index[0]["term"].capitalize() if index else "Lecture or meeting notes"),
-            "overview": overview, "topics": groups, "extractive_topics": excerpts,
+            "overview": overview, "overview_origin": overview_origin, "topics": groups, "extractive_topics": excerpts,
             "topic_audit": audit_topics(evidence, groups),
             "corrections": list(corrections_by_source.values()),
             "coverage": {"chunks": len(chunks), "processed_segments": len(evidence), "cited_segments": len(cited_ids),
@@ -780,8 +795,9 @@ def decode_cards(data, available, kind, language, difficulty, topic):
             if len(choices) != count or len(set(choice_keys)) != count or "" in choice_keys:
                 trace.reject("invalid_options_or_answer_key")
                 continue
-            if answer_key not in choice_keys and kind == "mcq" and re.fullmatch(r"[a-d][).:]?", answer_key):
-                index = ord(answer_key[0]) - ord("a")
+            option_ref = re.fullmatch(r"(?:option\s+)?([a-d])[).:]?", answer_key)
+            if answer_key not in choice_keys and kind == "mcq" and option_ref:
+                index = ord(option_ref[1]) - ord("a")
                 answer, answer_key = choices[index], choice_keys[index]
             if answer_key not in choice_keys:
                 if kind != "mcq" or not answer_key or answer_key not in explanation.casefold():

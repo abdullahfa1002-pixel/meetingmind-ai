@@ -40,7 +40,8 @@ export function MeetingPage() {
     queryKey: ['meeting', id], queryFn: () => get<Details>(`${path}?output_language=mixed`),
     refetchInterval: query => query.state.data && active(query.state.data.job) ? 1100 : false,
   })
-  const policy = output ?? meeting.data?.output_language ?? 'mixed'
+  const supportsUrduViews = !meeting.data?.language || ['ur', 'en', 'mixed'].includes(meeting.data.language)
+  const policy = supportsUrduViews ? output ?? meeting.data?.output_language ?? 'mixed' : 'original'
   const translated = useQuery({
     queryKey: ['meeting-output', id, policy, meeting.data?.job.status],
     queryFn: () => get<Details>(`${path}?output_language=${policy}`),
@@ -63,11 +64,12 @@ export function MeetingPage() {
   ]
   const typeLabel = contentTypes.find(([value]) => value === type)?.[1]
   const exportQuery = `?output_language=${policy}${includeTranscript ? '&include_transcript=true' : ''}`
+  const pdfView = tab === 'overview' ? 'quick' : tab === 'detailed' ? 'detailed' : 'complete'
   return <>
     <Link className="back-link" to="/meetings"><ArrowLeft size={16} /> All meetings</Link>
     <PageHead title={data.title} description={`${dateLabel(data.date)} · ${data.demo ? 'Demo meeting' : typeLabel}`}>
       <button title="Rename meeting" onClick={() => setRename(true)}><Pencil size={16} /> Rename</button>
-      <a className="button primary" href={`${BASE}${path}/export/pdf${exportQuery}`}><Download size={17} /> Export PDF</a>
+      <a className="button primary" href={`${BASE}${path}/export/pdf${exportQuery}&view=${pdfView}`}><Download size={17} /> Export PDF</a>
     </PageHead>
     <div className="panel meeting-preferences">
       <label>Output language<select value={policy} disabled={preferenceAction.busy} onChange={event => {
@@ -75,7 +77,7 @@ export function MeetingPage() {
         setOutput(language)
         void preferenceAction.run(() => api.patch(path, { output_language: language }), undefined, false)
       }}>
-        {outputLanguages.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+        {outputLanguages.filter(([value]) => supportsUrduViews || value === 'original').map(([value, label]) => <option value={value} key={value}>{label}</option>)}
       </select></label>
       {!data.demo && <label>Content type<select value={data.content_type ?? 'auto'} disabled={running || preferenceAction.busy}
         onChange={event => {
@@ -119,14 +121,15 @@ export function MeetingPage() {
     {(tab === 'detailed' || tab === 'minutes') && <SummaryView kind={tab} meeting={data} seek={seek}
       exportLink={`${BASE}${path}/export/minutes${exportQuery}&view=${tab === 'detailed' ? 'detailed' : 'complete'}`} />}
     {type === 'lecture' && tab === 'detailed' && <Revision path={path} policy={policy} seek={seek} />}
-    {tab === 'generative' && <Intelligence key={`${id}-report`} path={path} policy={policy} purpose="report"
+    {tab === 'generative' && <Intelligence key={`${id}-report`} path={path} policy={policy} purpose="report" sourceLanguage={data.language}
       ready={data.job.status === 'ready'} seek={seek} />}
     {tab === 'study' && type === 'lecture' && <>
-      <Intelligence key={`${id}-study`} path={path} policy={policy} purpose="study"
+      <Intelligence key={`${id}-study`} path={path} policy={policy} purpose="study" sourceLanguage={data.language}
         ready={data.job.status === 'ready'} seek={seek} />
       <Revision path={path} policy={policy} seek={seek} />
     </>}
-    {tab === 'transcript' && <Transcript key={id} meeting={data} path={path} jump={jump} policy={policy} />}
+    {tab === 'transcript' && <Transcript key={id} meeting={data} path={path} jump={jump} policy={policy}
+      focusSegment={Number(params.get('segment')) || undefined} />}
     {tab === 'tasks' && <section className="panel"><div className="panel-head"><h2>Action items</h2><div className="actions">
       <a className="button" href={`${BASE}${path}/export/csv${exportQuery}`}><Download size={16} /> CSV</a>
       <button className="primary" onClick={() => setCreateTask(true)}><Plus size={16} /> Add task</button>
@@ -138,7 +141,7 @@ export function MeetingPage() {
       {data.keywords.map(item => <span className="tag" key={item.term}>{item.term} <small>×{item.count}</small></span>)}
     </div>{!data.keywords.length && <Empty title="No keywords available" />}</section>}
     {tab === 'assistant' && <>
-      <Intelligence key={`${id}-assistant`} path={path} policy={policy} purpose="assistant"
+      <Intelligence key={`${id}-assistant`} path={path} policy={policy} purpose="assistant" sourceLanguage={data.language}
         ready={data.job.status === 'ready'} seek={seek} suggestions={type === 'lecture' ? lectureQuestions : []} />
       {type === 'lecture' && <div className="actions"><button onClick={() => select('study')}>
         Generate revision questions from this lecture
@@ -202,6 +205,7 @@ function Overview({ meeting, seek, exportLink }: { meeting: Details; seek: (item
       <EvidencePanel title="Highlights" items={summary?.highlights} seek={seek} />
       {type === 'meeting' && <EvidencePanel title="Decisions" items={meeting.decisions.map(item => item.evidence)} seek={seek} />}
       <EvidencePanel title={type === 'lecture' ? 'Important questions' : 'Unresolved questions'} items={summary?.questions} seek={seek} />
+      {type === 'interview' && <EvidencePanel title="Interview questions and responses" items={structured?.interview_exchanges} seek={seek} />}
       {type === 'meeting' && <EvidencePanel title="Next meeting" items={summary?.next_meeting} seek={seek} />}
       {type === 'lecture' && <EvidencePanel title="Key takeaways" items={structured?.takeaways} seek={seek} />}
     </div>
@@ -287,7 +291,9 @@ export function Highlight({ text, search }: { text: string; search: string }) {
   return <>{parts.map((part, index) => index % 2 ? <mark key={index}>{part}</mark> : part)}</>
 }
 
-function Transcript({ meeting, path, jump, policy }: { meeting: Details; path: string; jump?: Evidence; policy: OutputLanguage }) {
+function Transcript({ meeting, path, jump, policy, focusSegment }: {
+  meeting: Details; path: string; jump?: Evidence; policy: OutputLanguage; focusSegment?: number
+}) {
   const [view, setView] = useState<OutputLanguage>()
   const language = view ?? policy
   const query = useQuery({ queryKey: ['transcript', meeting.id, language, meeting.job.status],
@@ -306,11 +312,12 @@ function Transcript({ meeting, path, jump, policy }: { meeting: Details; path: s
     if (audio.current && audio.current.readyState > 0) audio.current.currentTime = seconds
   }
 
+  const target = jump ?? query.data?.find(segment => segment.id === focusSegment)
   useEffect(() => {
-    if (!jump || !query.data) return
-    playAt(jump.start)
-    document.getElementById(`segment-${jump.segment_id ?? (jump as Segment).id}`)?.scrollIntoView({ block: 'center' })
-  }, [jump, query.data])
+    if (!target || !query.data) return
+    playAt(target.start)
+    document.getElementById(`segment-${target.segment_id ?? (target as Segment).id}`)?.scrollIntoView({ block: 'center' })
+  }, [target, query.data])
 
   return <section className="panel stack">
     <div className="panel-head"><h2>Transcript</h2><div className="actions">
@@ -332,7 +339,7 @@ function Transcript({ meeting, path, jump, policy }: { meeting: Details; path: s
     {query.isPending && <Loading />}
     {query.error && <ErrorBox error={query.error} />}
     {segments.filter(item => item.text.toLowerCase().includes(search.trim().toLowerCase())).map(item =>
-      <div className={`transcript-row ${jump && item.start === jump.start ? 'selected' : ''}`} id={`segment-${item.id}`} key={item.id}>
+      <div className={`transcript-row ${target && item.start === target.start ? 'selected' : ''}`} id={`segment-${item.id}`} key={item.id}>
         {meeting.media && meeting.duration > 0 ? <button className="timestamp" title="Seek to timestamp" onClick={() => playAt(item.start)}>{stamp(item.start)}</button>
           : <span className="timestamp">{stamp(item.start)}</span>}
         <span dir="auto"><Highlight search={search} text={item.text} />{item.uncertain && <><br /><small>Review audio</small></>}</span>
